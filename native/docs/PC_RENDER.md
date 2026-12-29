@@ -113,7 +113,9 @@ six frames after the last one went (frames that count, see below). It is card me
   upload heap. For individually allocated buffer tiles, the CPU writes an L0 mapping and the GPU reads a matching buffer in VRAM.
   The mapping queue copies each dirty range after the tile mappings and before their fence signal. A batch of copies alone signals too.
   Gaps between writes can contain GPU results and stay untouched. The CPU mapping contains the CPU's last writes. Readback buffers,
-  the frame arena, explicit spills and heaps without room for a local copy retain their direct mappings. On a card with local upload
+  the frame arena, explicit spills and heaps without room for a local copy retain their direct mappings. The end of that arena, which
+  the processor reads too, gets no copy here: the copy would be ordinary memory as well, and the card reads either over the bus
+  (`LARP_PC_SPACE_DIRECT_TAIL=0`: a copy as before). On a card with local upload
   heaps the staging path stays off, including after an individual allocation falls back to L0.
 * **Comparing buffer costs.** The ignored `render::space_cost` test measures sequential and scattered GPU reads and a round of 160 CPU writes
   totalling 18 MiB followed by a scattered 16 MiB read. Set `LARP_PC_RENDER_GPU_UPLOAD=0` and `LARP_CVV=0` to mask both local providers,
@@ -1226,6 +1228,7 @@ Milliseconds for the draws of a frame by day, without their pixels (RTX 4080), a
 | `LARP_PC_DEFER_VIEWS=1` | force six-frame descriptor heap rotation. `0` disables it. By default Native checks for `wine_get_version` in `ntdll.dll` once and enables rotation on Wine and Proton. |
 | `LARP_ULTRAWIDE=1` | the size of the picture, the camera's angle and the size of the interface come from `ultrawide\uw-options.ini` beside the program, made at the first such start (`engine/wide.rs`). A `resolution` the engine does not list comes before it. `0`: at such a size the interface keeps 16:9 in the middle instead of taking the whole width |
 | `LARP_PC_SCALE=<0.2 to 1>` | how much of the output's width and height the title draws itself under its own upscaler (`scale.rs`). Its own is two thirds: 1706x960 for 2560x1440. 1 draws every pixel |
+| `LARP_PC_SPACE_DIRECT_TAIL=0` | without Resizable BAR (`LARP_PC_RENDER_SHARED=1`) the end of the frame arena, which the processor reads too, gets a copy in ordinary memory, and the card reads that one |
 | `LARP_PC_SPACE_BURST_STOCK=0` | a card of more than 8 GB gives its empty buffer heaps back, and makes none ahead, as soon as its caches have to go; otherwise it keeps that stock until less than 256 MiB are left |
 | `LARP_PC_RENDER_GPU_UPLOAD=0` | Windows is taken not to have heaps of the card's that the processor writes, to try those of NVIDIA's driver |
 | `LARP_UPLOAD_HEAPS_OPT_IN=0` | a Windows before 11 24H2 is not asked for heaps of the card's that the processor writes |

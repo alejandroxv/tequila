@@ -3056,7 +3056,9 @@ mod tests {
         assert_eq!(read(), [1; 32]);
         put(cpu, [2u8; 32]);
         unsafe { buffers.unlocked(lock(cpu, obj, [3, 19], 2).as_ptr() as usize) };
-        let mut expected = [if buffers.arena_parts { 1 } else { 2 }; 32];
+        // (Where the card reads the processor's bytes in place, it sees what was written beside that part as well.)
+        let in_place = space.line().contains("read by the card in place");
+        let mut expected = [if buffers.arena_parts && !in_place { 1 } else { 2 }; 32];
         expected[3..19].fill(2);
         assert_eq!(read(), expected);
         unsafe { buffers.unlocked(lock(cpu, obj, [3, 33], 2).as_ptr() as usize) };

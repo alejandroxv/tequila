@@ -254,6 +254,11 @@ const SHOWS: usize = 4096;
 /// How much is taken at the most until two kinds of memory lie in a row.
 const TRIED: u64 = 3 << 30;
 
+/// `LARP_PC_SPACE_DIRECT_TAIL=0`: without Resizable BAR the frames' data that the processor reads too gets a copy in ordinary memory, as before.
+fn direct_tail() -> bool {
+    super::dlss_inputs::says("LARP_PC_SPACE_DIRECT_TAIL")
+}
+
 fn arena_attempts(bytes: u64, tuned: bool) -> u64 {
     (TRIED / bytes).min(if tuned { 4 } else { 64 })
 }
@@ -2344,7 +2349,10 @@ impl Space {
         let cpu = first_heap.cpu;
         let upload = first_heap.gpu_upload;
         let on_card = if first_heap.local { card * GRANULE } else { 0 };
-        let copy = match (own != 0).then(|| self.heap(own * GRANULE)).transpose() {
+        // Without card memory the processor can write, the copy would be ordinary memory too: the card reads the tail over the bus either way,
+        // so it reads the engine's own bytes there, as it does in front of them.
+        let direct = !self.local_upload && cvv::probe::shared() && direct_tail();
+        let copy = match (own != 0 && !direct).then(|| self.heap(own * GRANULE)).transpose() {
             Ok(copy) => copy,
             Err(why) => {
                 drop(b);
@@ -2356,15 +2364,18 @@ impl Space {
         // SAFETY: two mappings that stay (below), on 64 KiB each; memory of a new heap is nought.
         let cached = copy.as_ref().map(|c| unsafe { Cached::new(cpu + (card * GRANULE) as usize, c.cpu, (own * GRANULE) as usize) });
         let first = b.heaps.len() as u32;
+        // (Where the processor's tail lies: behind the card's part in one shared heap, or in the last heap by itself.)
+        let tail = if heaps.len() == 1 { (first, card) } else { (first + 1, 0) };
         b.heaps.extend(heaps.into_iter().map(|(_, h)| Tiles::whole(h)));
-        let second = b.heaps.len() as u32;
+        let second = if copy.is_some() { (b.heaps.len() as u32, 0) } else { tail };
         b.heaps.extend(copy.map(Tiles::whole));
         let mut runs = Vec::new();
-        for (heap, tile, count) in [(first, 0, card), (second, card, own)].into_iter().filter(|(.., count)| *count != 0) {
-            runs.extend(split_window_runs(address, tile, count, heap));
+        for ((heap, begins), tile, count) in [((first, 0), 0, card), (second, card, own)].into_iter().filter(|(.., count)| *count != 0) {
+            runs.extend(split_window_runs(address, tile, count, heap).into_iter().map(|r| Run { from: r.from + begins as u32, ..r }));
             for t in 0..count {
-                b.places.insert(from + tile + t, (heap, t as u32));
-                runs.extend(self.seen_earlier(from + tile + t).map(|(window, earlier, to)| Run { window, earlier, to, heap, from: t as u32, tiles: 1 }));
+                let own = (begins + t) as u32;
+                b.places.insert(from + tile + t, (heap, own));
+                runs.extend(self.seen_earlier(from + tile + t).map(|(window, earlier, to)| Run { window, earlier, to, heap, from: own, tiles: 1 }));
             }
         }
         self.map(&mut b, runs)?;
@@ -2894,7 +2905,8 @@ impl Space {
             self.bytes_on_card() >> 20
         )
             + &self.arena.get().map_or(String::new(), |b| {
-                let cached = b.cached.as_ref().map_or(String::new(), |c| {
+                let none = || if b.on_card == 0 { ", all of it read by the card in place".to_string() } else { String::new() };
+                let cached = b.cached.as_ref().map_or_else(none, |c| {
                     let location = if b.copy_local { "on the card" } else { "in shared memory" };
                     format!(", the last {} MiB with a copy {location}: {}", c.len() >> 20, c.line())
                 });
@@ -4178,7 +4190,8 @@ mod tests {
         let len = 6 * GRANULE;
         space.arena(address, len, GRANULE, 4 * GRANULE).unwrap();
         assert_eq!(space.bytes_on_card(), 0);
-        assert_eq!(space.counts.heaps_most.load(Relaxed), len + 2 * GRANULE, "only the arena and the cached tail's copy");
+        let copied = if direct_tail() { 0 } else { 2 * GRANULE };
+        assert_eq!(space.counts.heaps_most.load(Relaxed), len + copied, "only the arena, and the cached tail's copy where there is one");
         assert!(!space.direct_upload(address, len));
         space.hold(address + len, GRANULE).unwrap();
         assert!(!space.direct_upload(address + len, GRANULE));
@@ -4186,7 +4199,7 @@ mod tests {
         let bus = if space.staged { 0 } else { HEAP };
         assert!(line.contains(&format!("{} MiB of dealt heaps in shared fallback", bus >> 20)));
         assert_eq!(space.bytes_on_card(), HEAP - bus);
-        assert!(line.contains("with a copy in shared memory"));
+        assert!(line.contains(if direct_tail() { "all of it read by the card in place" } else { "with a copy in shared memory" }));
         assert_eq!(space.counts.spilled.load(Relaxed), 0);
         assert!(gpu.complaints().is_empty());
     }
@@ -4230,9 +4243,13 @@ mod tests {
         unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), own as *mut u8, 200_000) };
         let (window, at) = space.place(seam).expect("a window");
         let seen = gpu.read_buffer(window, at, 200_000);
-        assert!(seen[..BEFORE] == bytes[..BEFORE] && seen[BEFORE..].iter().all(|b| *b == 0), "the card read something else before");
+        let local = cvv::on_card(&gpu.device);
+        // (Without memory of the card's to copy to, the card reads the processor's bytes in place and nothing has to be said.)
+        let direct = !local && direct_tail();
+        assert!(seen[..BEFORE] == bytes[..BEFORE], "the card read something else before");
+        assert!(if direct { seen[BEFORE..] == bytes[BEFORE..200_000] } else { seen[BEFORE..].iter().all(|b| *b == 0) }, "the card read something else before");
         // SAFETY: as above, and nobody writes there.
-        assert!(unsafe { space.written_back(own, 200_000) } && !unsafe { space.written_back(cpu, 200_000) });
+        assert!(unsafe { space.written_back(own, 200_000) } != direct && !unsafe { space.written_back(cpu, 200_000) });
         assert!(gpu.read_buffer(window, at, 200_000) == bytes[..200_000], "the card read something else over the seam");
         // What is written for the engine there is seen at once.
         // SAFETY: memory of the test's.
@@ -4240,8 +4257,8 @@ mod tests {
         assert!(gpu.read_buffer(window, at + 50_000, 70_000) == bytes[7..70_007], "the card read something else afterwards");
         // SAFETY: as above.
         assert!(unsafe { std::slice::from_raw_parts((own + 50_000) as *const u8, 70_000) } == &bytes[7..70_007], "the processor read something else");
-        let local = cvv::on_card(&gpu.device);
-        assert!(space.line().contains(if local { "with a copy on the card" } else { "with a copy in shared memory" }));
+        let said = if local { "with a copy on the card" } else if direct { "all of it read by the card in place" } else { "with a copy in shared memory" };
+        assert!(space.line().contains(said));
         assert_eq!(space.arena.get().map(|b| b.on_card), Some(if local { 100 << 17 } else { 0 }));
         assert_eq!(space.bytes_on_card(), if local { len } else { 0 });
         // All of it to be read, or nothing: one kind of memory.
@@ -4250,7 +4267,7 @@ mod tests {
             let cpu = space.arena(address, len, 1 << 17, read).expect("the arena");
             let last = cpu + len as usize - 4;
             // SAFETY: as above.
-            assert_eq!(unsafe { (last as *mut u32).write(77); space.written_back(last, 4) }, read == 0);
+            assert_eq!(unsafe { (last as *mut u32).write(77); space.written_back(last, 4) }, read == 0 && !direct);
             let (window, at) = space.place(address + len - 4).expect("a window");
             assert_eq!((gpu.read_buffer(window, at, 4), space.arena.get().map(|b| b.on_card)), (vec![77, 0, 0, 0], Some(if local { read } else { 0 })));
         }
